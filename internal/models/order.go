@@ -1,6 +1,10 @@
+// Package models holds the core domain types shared by every layer of GoTrade.
 package models
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 type Side string
 
@@ -9,12 +13,24 @@ const (
 	Sell Side = "SELL"
 )
 
+// Opposite returns the other side of the book.
+func (s Side) Opposite() Side {
+	if s == Buy {
+		return Sell
+	}
+	return Buy
+}
+
+func (s Side) Valid() bool { return s == Buy || s == Sell }
+
 type OrderType string
 
 const (
 	Market OrderType = "MARKET"
 	Limit  OrderType = "LIMIT"
 )
+
+func (t OrderType) Valid() bool { return t == Market || t == Limit }
 
 type OrderStatus string
 
@@ -26,17 +42,31 @@ const (
 	Rejected        OrderStatus = "REJECTED"
 )
 
+// Terminal reports whether no further state transitions are possible.
+func (s OrderStatus) Terminal() bool {
+	return s == Filled || s == Cancelled || s == Rejected
+}
+
+// Order is a single order and its full lifecycle state.
+//
+// Lifecycle: NEW -> PARTIALLY_FILLED -> FILLED, with CANCELLED reachable from
+// any non-terminal state and REJECTED only at entry (pre-trade risk).
 type Order struct {
-	ID        string      `json:"id"`
-	Symbol    string      `json:"symbol"`
-	Side      Side        `json:"side"`
-	Type      OrderType   `json:"type"`
-	Price     float64     `json:"price"`
-	Quantity  int64       `json:"quantity"`
-	FilledQty int64       `json:"filled_quantity"`
-	Status    OrderStatus `json:"status"`
-	CreatedAt time.Time   `json:"created_at"`
-	UpdatedAt time.Time   `json:"updated_at"`
+	ID            string      `json:"id"`
+	ClientOrderID string      `json:"client_order_id,omitempty"`
+	AccountID     string      `json:"account_id"`
+	Symbol        string      `json:"symbol"`
+	Side          Side        `json:"side"`
+	Type          OrderType   `json:"type"`
+	Price         float64     `json:"price"`
+	Quantity      int64       `json:"quantity"`
+	FilledQty     int64       `json:"filled_quantity"`
+	AvgFillPrice  float64     `json:"avg_fill_price"`
+	Status        OrderStatus `json:"status"`
+	RejectReason  string      `json:"reject_reason,omitempty"`
+	Seq           uint64      `json:"seq"`
+	CreatedAt     time.Time   `json:"created_at"`
+	UpdatedAt     time.Time   `json:"updated_at"`
 }
 
 func (o *Order) IsFullyFilled() bool {
@@ -47,23 +77,32 @@ func (o *Order) RemainingQty() int64 {
 	return o.Quantity - o.FilledQty
 }
 
-type Trade struct {
-	ID          string    `json:"id"`
-	Symbol      string    `json:"symbol"`
-	Price       float64   `json:"price"`
-	Quantity    int64     `json:"quantity"`
-	BuyOrderID  string    `json:"buy_order_id"`
-	SellOrderID string    `json:"sell_order_id"`
-	Timestamp   time.Time `json:"timestamp"`
+// Active reports whether the order can still trade.
+func (o *Order) Active() bool {
+	return o.Status == New || o.Status == PartiallyFilled || o.Status == ""
 }
 
-type OrderBookSnapshot struct {
-	Symbol       string      `json:"symbol"`
-	BestBid      float64     `json:"best_bid"`
-	BestAsk      float64     `json:"best_ask"`
-	Spread       float64     `json:"spread"`
-	BuyOrders    []*Order    `json:"buy_orders"`
-	SellOrders   []*Order    `json:"sell_orders"`
-	TotalBuys    int64       `json:"total_buys"`
-	TotalSells   int64       `json:"total_sells"`
+// Fill applies an execution of qty at price and advances the order status.
+func (o *Order) Fill(qty int64, price float64, at time.Time) {
+	notional := o.AvgFillPrice*float64(o.FilledQty) + price*float64(qty)
+	o.FilledQty += qty
+	o.AvgFillPrice = RoundPrice(notional / float64(o.FilledQty))
+	if o.FilledQty >= o.Quantity {
+		o.Status = Filled
+	} else {
+		o.Status = PartiallyFilled
+	}
+	o.UpdatedAt = at
+}
+
+// TickSize is the minimum price increment.
+const TickSize = 0.01
+
+const ticksPerUnit = 100 // 1 / TickSize
+
+// RoundPrice snaps a price to the tick grid. Dividing by an exact integer
+// (rather than multiplying by 0.01) yields the closest float64 to the decimal
+// price, so 186.45 prints as 186.45, not 186.45000000000002.
+func RoundPrice(p float64) float64 {
+	return math.Round(p*ticksPerUnit) / ticksPerUnit
 }
