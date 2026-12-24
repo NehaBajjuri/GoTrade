@@ -1,0 +1,6 @@
+web/node_modules/
+web/dist/
+*.exe
+.env
+data/
+web/*.tsbuildinfo
