@@ -3,3 +3,4 @@ web/dist/
 *.exe
 .env
 data/
+web/*.tsbuildinfo
