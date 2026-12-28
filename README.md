@@ -1,6 +1,14 @@
 # GoTrade
 
+[![CI](https://github.com/NehaBajjuri/GoTrade/actions/workflows/ci.yml/badge.svg)](https://github.com/NehaBajjuri/GoTrade/actions/workflows/ci.yml)
+
 GoTrade is an electronic trading platform that simulates the core parts of a modern exchange: order management, pre-trade risk, a price-time-priority matching engine, real-time market data, and event streaming to downstream systems.
+
+It is written in Go with a React UI, and uses PostgreSQL, Redis, Kafka, Prometheus and Grafana. All of them are optional: `go run ./cmd/server` starts a working exchange with nothing else installed.
+
+- **Correct:** the matching engine is checked trade by trade against a simple reference model over 100,000 random steps.
+- **Durable:** PostgreSQL was killed for 10 seconds under load and no accepted order was lost ([Reliability](#reliability)).
+- **Measured:** about 6,800 orders/s over HTTP with PostgreSQL and Redis, on 2 shared CPU cores ([Performance](#performance)).
 
 ```
             ┌───────────── React UI (web/) ─────────────┐
@@ -33,7 +41,7 @@ GoTrade is an electronic trading platform that simulates the core parts of a mod
 - Market orders sweep the book. Any unfilled remainder is cancelled, so they behave as immediate-or-cancel.
 - Partial fills, with average fill price tracking. Trades always print at the resting (maker) order's price.
 - Each symbol has its own engine and lock, so symbols match concurrently. All book mutations happen under the book's write lock, and readers get copies. The test suite runs under `go test -race`.
-- About 240 ns and 2 allocations per order in the matching core (`BenchmarkSubmitOrder`).
+- About 290 ns and 2 allocations per order in the matching core. See [Performance](#performance).
 
 **Order lifecycle** (`internal/oms`)
 - `NEW → PARTIALLY_FILLED → FILLED`. Open orders can move to `CANCELLED`, and risk failures end in `REJECTED` with a reason.
@@ -56,7 +64,7 @@ Accepted orders reserve exposure, so concurrent orders cannot jointly breach a l
 
 **Persistence and streaming**
 - **Kafka** (`internal/events/kafka.go`): orders, trades and market data are streamed to `gotrade.orders`, `gotrade.trades` and `gotrade.marketdata`. Messages are keyed by symbol, so each symbol's events stay in order within one partition. The async producer batches writes off the hot path.
-- **PostgreSQL** (`internal/storage/postgres`): a Kafka consumer group writes order and trade events to Postgres in batched transactions. It commits offsets only after a successful write, which gives at-least-once delivery, and the writes are idempotent upserts. Without Kafka, a background batch writer persists the events directly.
+- **PostgreSQL** (`internal/storage/postgres`): a Kafka consumer group writes order and trade events to Postgres in batched transactions. It commits offsets only after a successful write, which gives at-least-once delivery, and the writes are idempotent upserts. Without Kafka, a background batch writer persists the events directly and retries while the database is down.
 - **Redis** (`internal/storage/rediscache`): stores net positions per account, the latest book snapshot per symbol, and client-order-ID idempotency keys. Updates are pipelined.
 - **Recovery**: on startup the server first persists any order and trade events still waiting in Kafka, and keeps going until the consumer group's lag is zero. Only then does it rebuild the order books from open orders in Postgres, keeping their original time priority. It replays the full trade history to restore positions, average cost and realized P&L, and restores the trade tape, statistics, account limits and today's traded notional. Without Postgres, positions come from Redis.
 
@@ -119,11 +127,84 @@ Replay flags: `-date` (UTC day; default is the newest published), `-start HH:MM`
 ```powershell
 go test -race ./...
 ```
+
+Tests that need PostgreSQL, Redis or Kafka are skipped unless you point them at one. **They erase it**, so use throwaway instances. `-p 1` stops packages sharing the database from running at once.
+
+| Variable | Example |
+|---|---|
+| `TEST_DATABASE_URL` | `postgres://gotrade:gotrade@localhost:5432/gotrade_test?sslmode=disable` |
+| `TEST_REDIS_ADDR` | `localhost:6379` |
+| `TEST_KAFKA_BROKERS` | `localhost:9092` |
+
 ```powershell
-go test -run x -bench . -benchmem ./internal/matching
+go test -race -p 1 ./...
 ```
 
+CI runs everything, with all three services, on every pull request.
+
+## Performance
+
+Measured on a 2-core Intel Xeon at 2.10 GHz (cloud VM, 7 GB RAM), Linux, Go 1.27. The load generator, server and databases all shared those 2 cores, so expect more from separate machines.
+
+**Over HTTP** (`cmd/loadtest`, 30 s per run with databases, 20 s in memory). Each connection sends its next order when the previous one is answered.
+
+| Setup | Connections | Orders/s | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| In memory | 1 | 6,126 | 0.15 ms | 0.23 ms | 0.32 ms |
+| In memory | 32 | 8,859 | 2.95 ms | 9.00 ms | 15.99 ms |
+| PostgreSQL + Redis | 1 | 4,107 | 0.20 ms | 0.50 ms | 0.84 ms |
+| PostgreSQL + Redis | 32 | 6,813 | 3.84 ms | 12.11 ms | 22.89 ms |
+
+At 32 connections both cores are saturated, so most of the latency is queueing.
+
+**In process** (`go test -bench`)
+
+| Benchmark | Result |
+|---|---|
+| Match or rest one order, shallow book | 290 ns |
+| Full order path: validation, risk, matching, metrics, book snapshot | 6.5 µs |
+| Market order filling against 100 resting orders | 24 µs |
+| Add and cancel, 100 orders on the book | 0.4 µs |
+| Add and cancel, 10,000 orders on the book | 6.9 µs |
+| Add and cancel, 100,000 orders on the book | 146 µs |
+
+Matching itself is a small part of the cost of an order; most of it is HTTP, JSON and building the book snapshot. Cancelling scans the book for the order, so its cost grows with depth. See [Limitations](#limitations).
+
+Reproduce it:
+```powershell
+go test -run x -bench . -benchmem ./internal/matching ./internal/oms
+```
+```powershell
+go run ./cmd/loadtest -conns 32 -duration 30s
+```
+
+## Reliability
+
+| Scenario | Result | Where |
+|---|---|---|
+| PostgreSQL killed for 10 s at 500 orders/s | All 14,992 orders saved, fills reconcile exactly | Manual run |
+| Full load for 60 s with PostgreSQL + Redis | All 368,416 orders saved, no events dropped | Manual run |
+| Server restart | Books, positions, average cost, P&L and limit usage all identical | `cmd/server/recovery_test.go` |
+| Kafka consumer dies before saving | The next consumer picks up every event | `internal/events/kafka_test.go` |
+| Old events redelivered | Orders never move backwards or reopen | `internal/storage/postgres/postgres_test.go` |
+| 50 copies of one request at once | Exactly one wins the `client_order_id` | `internal/storage/rediscache/redis_test.go` |
+| WebSocket client stops reading | It is disconnected and matching is not blocked | `internal/ws/hub_test.go` |
+
+The load test found a real bug: at full load the PostgreSQL writer fell behind and dropped events for orders the client had been told were accepted. Writing only the newest state of each order per batch, in larger batches, fixed it.
+
+## Limitations
+
+- **No authentication.** Any client can trade as any account or change its limits. It is a simulator, not something to expose to the internet.
+- **Cancels are O(n) in book depth.** Orders are kept in one sorted slice per side. Price levels with an ID index would make cancels constant time.
+- **Orders stay in memory.** The server keeps every order since startup for lookups, so memory grows with the number of orders.
+- **Persistence is asynchronous.** An order is acknowledged before it reaches PostgreSQL, so killing the server itself can lose the last few milliseconds. Without Kafka, a long database outage can also overflow the 65,536-event buffer. Overflow is logged and counted in `gotrade_sink_errors_total`.
+- **Prices are `float64`** snapped to a 0.01 tick, not integer ticks.
+- **No self-trade prevention**, and one server process owns all the books.
+
 ## API
+
+`account_id` and `client_order_id` are limited to 64 printable characters.
+
 
 | Method | Path | Description |
 |---|---|---|
@@ -169,6 +250,7 @@ curl.exe -X POST localhost:8080/api/v1/orders -H "Content-Type: application/json
 ```
 cmd/server         server entry point and dependency wiring, state recovery
 cmd/simulator      market-maker / taker order-flow generator (stock symbols)
+cmd/loadtest       measures HTTP throughput and latency
 cmd/replay         replays a real Binance trading day through GoTrade
 internal/replay    Binance archive download, checksum check and parser
 internal/api       REST handlers, CORS, middleware
@@ -183,3 +265,7 @@ internal/metrics   Prometheus instrumentation
 web/               React + TypeScript trading UI
 deploy/            Prometheus and Grafana provisioning
 ```
+
+## Licence
+
+[MIT](LICENSE)

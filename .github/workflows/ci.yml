@@ -1,0 +1,51 @@
+name: CI
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_USER: gotrade, POSTGRES_PASSWORD: gotrade, POSTGRES_DB: gotrade_test }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U gotrade" --health-interval 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-retries 10
+      kafka:
+        image: apache/kafka:3.9.0
+        ports: ["9092:9092"]
+    env:
+      TEST_DATABASE_URL: postgres://gotrade:gotrade@localhost:5432/gotrade_test?sslmode=disable
+      TEST_REDIS_ADDR: localhost:6379
+      TEST_KAFKA_BROKERS: localhost:9092
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - name: Format
+        run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - run: go vet ./...
+      # -p 1: packages share one test database.
+      - run: go test -race -p 1 -coverpkg=./internal/... -coverprofile=cover.out ./...
+      - run: go tool cover -func=cover.out | tail -1
+      - name: Benchmarks still run
+        run: go test -run xxx -bench 'SubmitOrder|PlaceOrder' -benchtime 1000x ./internal/matching ./internal/oms
+
+  web:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: web } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: web/package-lock.json }
+      - run: npm ci
+      - run: npm run build

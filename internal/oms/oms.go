@@ -177,6 +177,8 @@ func validate(r *OrderRequest) error {
 	switch {
 	case strings.TrimSpace(r.AccountID) == "":
 		return &ValidationError{"account_id is required"}
+	case !models.ValidID(r.AccountID) || !models.ValidID(r.ClientOrderID):
+		return &ValidationError{fmt.Sprintf("account_id and client_order_id must be at most %d printable characters", models.MaxIDLen)}
 	case !r.Side.Valid():
 		return &ValidationError{"side must be BUY or SELL"}
 	case !r.Type.Valid():
@@ -210,7 +212,13 @@ func abs(f float64) float64 {
 func (s *Service) PlaceOrder(ctx context.Context, req OrderRequest) (models.Order, error) {
 	start := time.Now()
 	if err := validate(&req); err != nil {
-		metrics.OrdersRejected.WithLabelValues(req.Symbol, "INVALID").Inc()
+		// Never use an unchecked symbol as a label: clients could create
+		// unlimited metric series.
+		label := "unknown"
+		if m, err := s.market(req.Symbol); err == nil {
+			label = m.symbol
+		}
+		metrics.OrdersRejected.WithLabelValues(label, "INVALID").Inc()
 		return models.Order{}, err
 	}
 	m, err := s.market(req.Symbol)
@@ -419,6 +427,14 @@ func (s *Service) publishBook(m *market) {
 	s.pub.Publish(events.Event{Type: events.BookUpdate, Symbol: m.symbol, Timestamp: snap.Timestamp, Data: snap})
 }
 
+// RestoreSeq continues order sequence numbers after n, the highest one used
+// before a restart (by any order, open or closed).
+func (s *Service) RestoreSeq(n uint64) {
+	if n > s.seq.Load() {
+		s.seq.Store(n)
+	}
+}
+
 // Restore rebuilds state from persisted open orders (sorted by Seq) on startup.
 func (s *Service) Restore(orders []models.Order) error {
 	sort.Slice(orders, func(i, j int) bool { return orders[i].Seq < orders[j].Seq })
@@ -440,9 +456,7 @@ func (s *Service) Restore(orders []models.Order) error {
 		s.live[order.ID] = order
 		s.views[order.ID] = o
 		s.ordersMu.Unlock()
-		if o.Seq > s.seq.Load() {
-			s.seq.Store(o.Seq)
-		}
+		s.RestoreSeq(o.Seq)
 	}
 	return nil
 }

@@ -219,6 +219,12 @@ func recoverState(ctx context.Context, svc *oms.Service, riskMgr *risk.Manager, 
 	}
 	svc.RestoreTrades(trades)
 
+	seq, err := store.MaxSeq(ctx)
+	if err != nil {
+		return err
+	}
+	svc.RestoreSeq(seq)
+
 	open, err := store.OpenOrders(ctx)
 	if err != nil {
 		return err
