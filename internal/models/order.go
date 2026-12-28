@@ -4,6 +4,8 @@ package models
 import (
 	"math"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 type Side string
@@ -86,7 +88,7 @@ func (o *Order) Active() bool {
 func (o *Order) Fill(qty int64, price float64, at time.Time) {
 	notional := o.AvgFillPrice*float64(o.FilledQty) + price*float64(qty)
 	o.FilledQty += qty
-	o.AvgFillPrice = RoundPrice(notional / float64(o.FilledQty))
+	o.AvgFillPrice = RoundAverage(notional / float64(o.FilledQty))
 	if o.FilledQty >= o.Quantity {
 		o.Status = Filled
 	} else {
@@ -105,4 +107,28 @@ const ticksPerUnit = 100 // 1 / TickSize
 // price, so 186.45 prints as 186.45, not 186.45000000000002.
 func RoundPrice(p float64) float64 {
 	return math.Round(p*ticksPerUnit) / ticksPerUnit
+}
+
+// RoundAverage trims floating-point noise from an average price. Averages fall
+// between ticks, so snapping them to the tick grid after every fill would
+// compound the error.
+func RoundAverage(p float64) float64 {
+	return math.Round(p*1e8) / 1e8
+}
+
+// MaxIDLen is the longest accepted account or client order ID, in characters.
+const MaxIDLen = 64
+
+// ValidID reports whether a client-supplied identifier is safe to store and
+// log: at most MaxIDLen printable characters.
+func ValidID(id string) bool {
+	if !utf8.ValidString(id) || utf8.RuneCountInString(id) > MaxIDLen {
+		return false
+	}
+	for _, r := range id {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
 }

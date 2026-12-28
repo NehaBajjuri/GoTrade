@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/NehaBajjuri/gotrade/internal/metrics"
+	"github.com/NehaBajjuri/gotrade/internal/models"
 	"github.com/NehaBajjuri/gotrade/internal/oms"
 	"github.com/NehaBajjuri/gotrade/internal/risk"
 )
@@ -189,6 +190,10 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) setLimits(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !models.ValidID(id) {
+		writeError(w, http.StatusBadRequest, errors.New("invalid account id"), "BAD_REQUEST")
+		return
+	}
 	l := s.OMS.Risk().Account(id).Limits // start from current so partial bodies work
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&l); err != nil {
 		writeError(w, http.StatusBadRequest, err, "BAD_REQUEST")

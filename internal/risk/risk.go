@@ -204,8 +204,6 @@ func (m *Manager) ApplyFill(accountID, symbol string, side models.Side, qty int6
 			p.AvgCost = price
 		}
 	}
-	p.AvgCost = models.RoundPrice(p.AvgCost)
-	p.RealizedPnL = models.RoundPrice(p.RealizedPnL)
 }
 
 // OrderDone releases any unfilled reservation once an order reaches a terminal
@@ -274,7 +272,12 @@ func (m *Manager) Account(accountID string) AccountView {
 	}
 	for _, p := range a.positions {
 		if p.Net != 0 || p.OpenBuy != 0 || p.OpenSell != 0 || p.RealizedPnL != 0 {
-			v.Positions = append(v.Positions, *p)
+			// Money is kept at full precision and rounded only for display:
+			// rounding per fill would erase the P&L of very small fills.
+			view := *p
+			view.AvgCost = models.RoundAverage(p.AvgCost)
+			view.RealizedPnL = models.RoundPrice(p.RealizedPnL)
+			v.Positions = append(v.Positions, view)
 		}
 	}
 	sort.Slice(v.Positions, func(i, j int) bool { return v.Positions[i].Symbol < v.Positions[j].Symbol })
